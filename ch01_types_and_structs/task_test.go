@@ -17,7 +17,8 @@
 //       StartedAt  time.Time
 //       FinishedAt time.Time
 //       ExitCode   int
-//       Error      string
+//       Error      string    // error description (why it failed)
+//       Output     string    // captured stdout+stderr from execution
 //   }
 //
 //   func NewTask(command string, args ...string) *Task

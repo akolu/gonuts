@@ -15,7 +15,8 @@
 //   func WithTiming(e executor.Executor, callback func(taskID string, d time.Duration)) executor.Executor
 //
 //   // WithRetry wraps an executor to retry failed executions up to maxRetries times.
-//   // - Does not retry when the context is canceled.
+//   // - Does not retry when the error wraps context.Canceled or context.DeadlineExceeded
+//   //   (check the error value with errors.Is, not ctx.Err()).
 //   // - Resets task Status to StatusPending between retries.
 //   func WithRetry(e executor.Executor, maxRetries int) executor.Executor
 package middleware

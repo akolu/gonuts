@@ -10,7 +10,7 @@
 //
 //   func (pe *ProcessExecutor) Execute(ctx context.Context, t *task.Task) error
 //     - Runs t.Command with t.Args using os/exec.CommandContext
-//     - Captures combined stdout+stderr output into t.Error (so the caller
+//     - Captures combined stdout+stderr output into t.Output (so the caller
 //       can inspect what the process printed)
 //     - Sets t.StartedAt = time.Now() before running
 //     - Sets t.FinishedAt = time.Now() after the process exits (always, even on failure)
@@ -113,12 +113,11 @@ func TestExecuteCapturesOutput(t *testing.T) {
 
 	_ = pe.Execute(context.Background(), tk)
 
-	// The output should be captured somewhere accessible on the task.
-	// We expect the student stores combined output in t.Error.
-	if tk.Error == "" {
-		t.Error("expected captured output in task.Error, got empty string")
+	// The output should be captured in t.Output (not t.Error — Error is for error descriptions).
+	if tk.Output == "" {
+		t.Error("expected captured output in task.Output, got empty string")
 	}
-	if got := tk.Error; got != "hello\n" {
+	if got := tk.Output; got != "hello\n" {
 		t.Errorf("captured output = %q, want %q", got, "hello\n")
 	}
 }
@@ -130,10 +129,10 @@ func TestExecuteCapturesStderr(t *testing.T) {
 
 	_ = pe.Execute(context.Background(), tk)
 
-	if tk.Error == "" {
-		t.Error("expected stderr output captured in task.Error, got empty string")
+	if tk.Output == "" {
+		t.Error("expected stderr output captured in task.Output, got empty string")
 	}
-	if got := tk.Error; got != "errmsg\n" {
+	if got := tk.Output; got != "errmsg\n" {
 		t.Errorf("captured stderr = %q, want %q", got, "errmsg\n")
 	}
 }

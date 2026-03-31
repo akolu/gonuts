@@ -83,12 +83,14 @@ What will feel weird: No map/filter/reduce -- you write `for` loops. Pointer rec
 1. [Go Blog -- Go Slices: usage and internals](https://go.dev/blog/slices-intro)
 2. [Effective Go -- Maps](https://go.dev/doc/effective_go#maps) -- comma-ok idiom, nil map behavior
 3. [Effective Go -- Pointers vs. Values](https://go.dev/doc/effective_go#pointers_vs_values)
-4. [Go Blog -- Share Memory By Communicating](https://go.dev/blog/codewalks/sharemem)
+4. [Go Blog -- Share Memory By Communicating](https://go.dev/blog/share-memory-by-communicating)
 5. [`sync.Mutex`](https://pkg.go.dev/sync#Mutex)
 
 ### Exercise
 
 Create `ch02_store/store.go`. Tests will run with `-race`.
+
+Note: the store isn't used again until ch08 (server). Chapters 3-7 build other components. It comes back.
 
 ---
 
@@ -185,7 +187,7 @@ What will feel natural: JSON from TypeScript. What's different: struct tags, `om
 
 ### Exercise
 
-Create `ch07_protocol/protocol.go`. You'll also need to add JSON marshaling methods to `task.Status` and `task.Task` (modify ch01 files).
+Create `ch07_protocol/protocol.go`. You'll also need to add JSON support to the task package (ch01): custom marshal/unmarshal for `Status` (as strings), and struct tags for `Task` fields (see exact tag names in the test file header). This is the first time you go back and modify an earlier chapter.
 
 ---
 

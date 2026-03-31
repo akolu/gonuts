@@ -4,20 +4,33 @@
 //
 //   func run(socketPath string, workers int, stdout, stderr io.Writer) error
 //     A testable entry point that wires everything together:
-//       1. Creates a store.Store (ch02).
-//       2. Creates a process.Executor (ch05) — executes real OS commands.
-//       3. Creates a workers.Pool (ch06) with the given worker count.
-//       4. Creates and starts a server.Server (ch08) listening on socketPath.
-//       5. Returns nil when the server shuts down cleanly, or an error on failure.
+//       1. Creates a store.NewStore() (ch02).
+//       2. Creates a process.NewProcessExecutor() (ch05) — executes real OS commands.
+//       3. Creates a workers.NewPool(workers, executor) (ch06).
+//       4. Creates a server.NewServer(socketPath, store, pool) (ch08).
+//       5. Starts the pool (pool.Start(ctx)) and the server (srv.Start(ctx)).
+//       6. Returns nil when the server shuts down cleanly, or an error on failure.
 //     The server should run until the context is cancelled or it encounters a
 //     fatal error. stdout/stderr are available for any diagnostic output.
+//
+//   func runWithContext(ctx context.Context, socketPath string, workers int, stdout, stderr io.Writer) error
+//     Same as run(), but accepts an external context for cancellation.
+//     run() should call runWithContext(context.Background(), ...).
+//     The tests use this to cleanly shut down the server.
 //
 //   func main()
 //     The real entry point. It should:
 //       - Choose a socket path (e.g., /tmp/gonuts.sock or from an env var).
 //       - Choose a worker count (e.g., 4 or from an env var).
 //       - Call run() with os.Stdout and os.Stderr.
-//       - Call os.Exit(1) if run() returns an error.
+//       - Call os.Exit(1) if run() returns a non-nil error.
+//
+// IMPORTANT: To make cancellation work end-to-end, you will need to evolve
+// your ch08 server to integrate the cancel.Manager from ch10. The ch08 "cancel"
+// request was a stub — here it must actually cancel a running task's context.
+// Wire a cancel.Manager into your server: register each task's cancel function
+// when submitting to the pool, and call Manager.Cancel() when handling cancel
+// requests.
 //
 // This test file exercises the complete system end-to-end: server, CLI, real
 // process execution, task lifecycle, and cancellation.
@@ -53,7 +66,7 @@ import (
 var uuidRe = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
 
 // ---------------------------------------------------------------------------
-// Helper: start the server via run() in a background goroutine.
+// Helper: start the server via runWithContext() in a background goroutine.
 // Returns the socket path. The server is torn down via t.Cleanup.
 // ---------------------------------------------------------------------------
 
@@ -101,7 +114,7 @@ func startServer(t *testing.T) string {
 	return socketPath
 }
 
-// runCLI is a helper that creates a CLI, runs it, and returns stdout, stderr, and exit code.
+// runCLI creates a CLI, runs it, and returns stdout, stderr, and exit code.
 func runCLI(t *testing.T, socketPath string, args ...string) (stdout string, stderr string, code int) {
 	t.Helper()
 	var outBuf, errBuf bytes.Buffer
@@ -125,21 +138,46 @@ func submitTask(t *testing.T, socketPath string, command string, args ...string)
 	return id
 }
 
-// ---------------------------------------------------------------------------
-// runWithContext: wrapper around run() that accepts a context.
-//
-// The student's run() signature is:
-//   func run(socketPath string, workers int, stdout, stderr io.Writer) error
-//
-// Since the test needs to cancel the server, we provide this adapter.
-// The student MUST also implement:
-//   func runWithContext(ctx context.Context, socketPath string, workers int, stdout, stderr io.Writer) error
-//
-// This is the context-aware variant that the server uses internally.
-// If the student only has run(), they should factor out runWithContext() and
-// have run() call it with context.Background().
-// ---------------------------------------------------------------------------
-// (The test imports runWithContext directly from package main.)
+// waitForStatus polls the status of a task until it matches one of the given
+// statuses (case-insensitive substring match) or the timeout expires.
+func waitForStatus(t *testing.T, socketPath, taskID string, timeout time.Duration, statuses ...string) string {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var lastOutput string
+	for time.Now().Before(deadline) {
+		out, _, rc := runCLI(t, socketPath, "status", taskID)
+		if rc != 0 {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		lastOutput = out
+		lower := strings.ToLower(out)
+		for _, s := range statuses {
+			if strings.Contains(lower, s) {
+				return lastOutput
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("task %s did not reach status %v within %v; last output:\n%s",
+		taskID, statuses, timeout, lastOutput)
+	return "" // unreachable
+}
+
+// goModRoot returns the directory containing go.mod.
+func goModRoot(t *testing.T) string {
+	t.Helper()
+	cmd := exec.Command("go", "env", "GOMOD")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go env GOMOD: %v", err)
+	}
+	modFile := strings.TrimSpace(string(out))
+	if modFile == "" || modFile == os.DevNull {
+		t.Fatal("not inside a Go module")
+	}
+	return filepath.Dir(modFile)
+}
 
 // ---------------------------------------------------------------------------
 // Test: the binary builds
@@ -171,21 +209,6 @@ func TestBinaryBuilds(t *testing.T) {
 	}
 }
 
-// goModRoot returns the root of the Go module (directory containing go.mod).
-func goModRoot(t *testing.T) string {
-	t.Helper()
-	cmd := exec.Command("go", "env", "GOMOD")
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("go env GOMOD: %v", err)
-	}
-	modFile := strings.TrimSpace(string(out))
-	if modFile == "" || modFile == os.DevNull {
-		t.Fatal("not inside a Go module")
-	}
-	return filepath.Dir(modFile)
-}
-
 // ---------------------------------------------------------------------------
 // Test: end-to-end happy path
 // ---------------------------------------------------------------------------
@@ -196,20 +219,18 @@ func TestEndToEnd(t *testing.T) {
 	}
 
 	// Entire test must complete within 30 seconds.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	deadline := time.NewTimer(30 * time.Second)
+	defer deadline.Stop()
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		t.Run("integration", func(t *testing.T) {
-			testEndToEnd(t)
-		})
+		testEndToEnd(t)
 	}()
 
 	select {
 	case <-done:
-	case <-ctx.Done():
+	case <-deadline.C:
 		t.Fatal("test timed out after 30 seconds")
 	}
 }
@@ -249,31 +270,14 @@ func testEndToEnd(t *testing.T) {
 	}
 
 	// ---------------------------------------------------------------
-	// 3. Wait for the echo tasks to complete (they are very fast).
+	// 3. Wait for all echo tasks to reach "done" status.
 	// ---------------------------------------------------------------
-	deadline := time.Now().Add(10 * time.Second)
 	for _, id := range ids {
-		for {
-			if time.Now().After(deadline) {
-				t.Fatalf("task %s did not complete within 10s", id)
-			}
-			out, _, rc := runCLI(t, socketPath, "status", id)
-			if rc != 0 {
-				t.Fatalf("status %s failed with code %d", id, rc)
-			}
-			lower := strings.ToLower(out)
-			if strings.Contains(lower, "done") {
-				break
-			}
-			if strings.Contains(lower, "failed") {
-				t.Fatalf("task %s failed unexpectedly:\n%s", id, out)
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
+		waitForStatus(t, socketPath, id, 10*time.Second, "done")
 	}
 
 	// ---------------------------------------------------------------
-	// 4. Verify each task shows StatusDone via status command.
+	// 4. Verify each task shows done via the status command.
 	// ---------------------------------------------------------------
 	for _, id := range ids {
 		stdout, stderr, code := runCLI(t, socketPath, "status", id)
@@ -293,7 +297,7 @@ func testEndToEnd(t *testing.T) {
 	sleepID := submitTask(t, socketPath, "sleep", "30")
 	t.Logf("submitted sleep task: %s", sleepID)
 
-	// Give it a moment to start.
+	// Wait for it to start running.
 	time.Sleep(500 * time.Millisecond)
 
 	// Cancel it.
@@ -306,26 +310,9 @@ func testEndToEnd(t *testing.T) {
 	}
 
 	// ---------------------------------------------------------------
-	// 6. Verify cancelled task shows failed status.
+	// 6. Verify cancelled task shows failed/cancelled status.
 	// ---------------------------------------------------------------
-	// Poll for a moment — the worker may need time to notice the cancel.
-	deadline = time.Now().Add(5 * time.Second)
-	var lastStatus string
-	for time.Now().Before(deadline) {
-		out, _, rc := runCLI(t, socketPath, "status", sleepID)
-		if rc != 0 {
-			time.Sleep(100 * time.Millisecond)
-			continue
-		}
-		lastStatus = strings.ToLower(out)
-		if strings.Contains(lastStatus, "failed") || strings.Contains(lastStatus, "cancel") {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if !strings.Contains(lastStatus, "failed") && !strings.Contains(lastStatus, "cancel") {
-		t.Errorf("cancelled task %s should show failed/cancelled status, got:\n%s", sleepID, lastStatus)
-	}
+	waitForStatus(t, socketPath, sleepID, 5*time.Second, "failed", "cancel")
 
 	// ---------------------------------------------------------------
 	// 7. Final list should show all tasks (3 done + 1 failed/cancelled).
@@ -345,8 +332,6 @@ func testEndToEnd(t *testing.T) {
 			t.Errorf("final list missing task %s", id)
 		}
 	}
-
-	t.Log("end-to-end integration test passed")
 }
 
 // ---------------------------------------------------------------------------
@@ -375,5 +360,49 @@ func TestListCountMatchesSubmissions(t *testing.T) {
 	taskLines := len(lines) - 1
 	if taskLines < taskCount {
 		t.Errorf("expected at least %d task lines, got %d:\n%s", taskCount, taskLines, stdout)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Test: server shuts down cleanly when context is cancelled
+// ---------------------------------------------------------------------------
+
+func TestServerShutdown(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	dir := t.TempDir()
+	socketPath := filepath.Join(dir, "shutdown.sock")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+
+	go func() {
+		var stdout, stderr bytes.Buffer
+		done <- runWithContext(ctx, socketPath, 2, &stdout, &stderr)
+	}()
+
+	// Wait for the server to start.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if conn, err := net.Dial("unix", socketPath); err == nil {
+			conn.Close()
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Cancel and verify clean shutdown.
+	cancel()
+
+	select {
+	case err := <-done:
+		// nil error or context.Canceled are both acceptable.
+		if err != nil && !strings.Contains(err.Error(), "context canceled") {
+			t.Errorf("runWithContext returned unexpected error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not shut down within 5s of context cancellation")
 	}
 }

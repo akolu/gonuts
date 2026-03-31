@@ -15,23 +15,25 @@
 //   Subcommands:
 //
 //     submit <command> [args...]
-//       Submits a new task to the server.
+//       Submits a new task to the server via the protocol (ch07).
+//       Sends a protocol.Request{Type: "submit", Command: ..., Args: ...}.
 //       Prints the assigned task ID to stdout (just the ID, followed by a newline).
 //       Returns 0 on success, 1 if the server connection fails.
 //
 //     status <task-id>
-//       Retrieves and prints details of a single task.
-//       Output must include the task ID, status, and command on separate lines.
+//       Sends a protocol.Request{Type: "status", TaskID: ...}.
+//       Prints task details to stdout: must include the task ID, status, and command.
 //       Returns 0 on success, 1 on error (e.g., task not found, connection failure).
 //
 //     list
+//       Sends a protocol.Request{Type: "list"}.
 //       Prints a table of all tasks. The table must have a header line containing
 //       at least: ID, STATUS, COMMAND, DURATION (tab- or space-separated).
 //       Each task appears on its own line below the header.
 //       Returns 0 on success, 1 on error.
 //
 //     cancel <task-id>
-//       Cancels the given task.
+//       Sends a protocol.Request{Type: "cancel", TaskID: ...}.
 //       Prints a confirmation message to stdout that contains the task ID.
 //       Returns 0 on success, 1 on error.
 //
@@ -42,19 +44,16 @@
 //       usage to stderr, returns 2.
 //     - Server connection failure: prints error to stderr, returns 1.
 //
+// The CLI communicates with the server over a Unix socket using the JSON
+// protocol from ch07. Each CLI invocation opens a connection, sends one
+// request, reads one response, and closes the connection.
+//
 // Required imports (your cli.go should use these packages):
-//
 //   github.com/akolu/gonuts/ch01_types_and_structs  (task types)
-//   github.com/akolu/gonuts/ch02_store              (store)
-//   github.com/akolu/gonuts/ch03_interfaces          (executor interface)
-//   github.com/akolu/gonuts/ch05_process              (process executor)
-//   github.com/akolu/gonuts/ch06_workers              (worker pool)
-//   github.com/akolu/gonuts/ch07_protocol             (client/server protocol)
-//   github.com/akolu/gonuts/ch08_server               (server)
+//   github.com/akolu/gonuts/ch07_protocol             (Request, Response types)
 //
-// The CLI communicates with the server over a Unix socket using the protocol
-// package (ch07). The test starts a real server, so your CLI must be a proper
-// client.
+// The test starts a real server (ch08) on a Unix socket, so your CLI must be
+// a proper protocol client.
 package cli
 
 import (
@@ -69,74 +68,75 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akolu/gonuts/ch01_types_and_structs"
+	task "github.com/akolu/gonuts/ch01_types_and_structs"
 	"github.com/akolu/gonuts/ch02_store"
-	"github.com/akolu/gonuts/ch03_interfaces"
 	"github.com/akolu/gonuts/ch06_workers"
 	"github.com/akolu/gonuts/ch08_server"
 )
 
 // ---------------------------------------------------------------------------
-// NoopExecutor — does nothing, tasks stay pending until the server marks them.
-// Used so submit tests don't depend on real process execution.
+// noopExecutor — marks tasks done immediately. Used so submit tests don't
+// depend on real process execution.
 // ---------------------------------------------------------------------------
 
 type noopExecutor struct{}
 
 func (noopExecutor) Execute(_ context.Context, t *task.Task) error {
-	t.Status = task.StatusDone
+	t.StartedAt = time.Now()
 	t.FinishedAt = time.Now()
+	t.Status = task.StatusDone
+	t.ExitCode = 0
 	return nil
 }
-
-var _ executor.Executor = noopExecutor{}
 
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
 
 // startTestServer starts a real server on a Unix socket inside t.TempDir().
-// It returns the socket path and a cleanup function.
+// It returns the socket path. The server is torn down via t.Cleanup.
 func startTestServer(t *testing.T) string {
 	t.Helper()
 
 	dir := t.TempDir()
 	socketPath := filepath.Join(dir, "test.sock")
 
-	st := store.New()
-	pool := workers.NewPool(2, st, noopExecutor{})
-	srv := server.New(socketPath, st, pool)
+	st := store.NewStore()
+	pool := workers.NewPool(2, &noopExecutor{})
+	srv := server.NewServer(socketPath, st, pool)
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// Wait for the socket to be available before returning.
-	ready := make(chan struct{})
+	// Start the pool before the server (matches how ch08 tests work).
+	pool.Start(ctx)
+
 	go func() {
-		// Small poll: wait until the socket file exists.
-		for i := 0; i < 100; i++ {
-			if _, err := os.Stat(socketPath); err == nil {
-				// Also try to connect to make sure the listener is live.
-				conn, err := net.Dial("unix", socketPath)
-				if err == nil {
-					conn.Close()
-					close(ready)
-					return
-				}
+		_ = srv.Start(ctx)
+	}()
+
+	// Wait for the socket to become available.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(socketPath); err == nil {
+			conn, err := net.Dial("unix", socketPath)
+			if err == nil {
+				conn.Close()
+				break
 			}
-			time.Sleep(10 * time.Millisecond)
 		}
-		close(ready) // give up after 1 second — tests will fail with a clear error
-	}()
+		time.Sleep(10 * time.Millisecond)
+	}
 
-	go func() {
-		_ = srv.ListenAndServe(ctx)
-	}()
-
-	<-ready
+	// Final verification.
+	conn, err := net.Dial("unix", socketPath)
+	if err != nil {
+		cancel()
+		t.Fatalf("server did not start within 2s: %v", err)
+	}
+	conn.Close()
 
 	t.Cleanup(func() {
 		cancel()
-		// Give the server a moment to clean up.
 		time.Sleep(50 * time.Millisecond)
 	})
 
@@ -446,7 +446,7 @@ func TestCancel(t *testing.T) {
 	// Submit a task.
 	var submitOut, submitErr bytes.Buffer
 	c := NewCLI(socketPath, &submitOut, &submitErr)
-	code := c.Run([]string{"submit", "sleep", "300"})
+	code := c.Run([]string{"submit", "echo", "hello"})
 	if code != 0 {
 		t.Fatalf("submit returned %d; stderr: %s", code, submitErr.String())
 	}
@@ -467,7 +467,7 @@ func TestCancel(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Multiple subcommands in sequence (sanity check)
+// Multiple subcommands in sequence (workflow sanity check)
 // ---------------------------------------------------------------------------
 
 func TestFullWorkflow(t *testing.T) {

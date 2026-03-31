@@ -23,6 +23,17 @@
 //   - task.Task time fields (CreatedAt, StartedAt, FinishedAt) should
 //     serialize as RFC 3339 strings. (time.Time does this by default in
 //     encoding/json, but verify with struct tags if needed.)
+//   - task.Task JSON field names (add these struct tags to ch01 Task):
+//       ID         `json:"id"`
+//       Command    `json:"command"`
+//       Args       `json:"args,omitempty"`
+//       Status     `json:"status"`
+//       CreatedAt  `json:"created_at"`
+//       StartedAt  `json:"started_at"`
+//       FinishedAt `json:"finished_at"`
+//       ExitCode   `json:"exit_code"`
+//       Error      `json:"error,omitempty"`
+//       Output     `json:"output,omitempty"`
 //
 // Dependencies (student must have completed):
 //   - ch01_types_and_structs (task package, with JSON support added)
